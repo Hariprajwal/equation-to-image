@@ -1,0 +1,1 @@
+# EQIMG test suite package

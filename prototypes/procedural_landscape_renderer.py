@@ -144,17 +144,17 @@ def fbm_terrain(x: torch.Tensor, z: torch.Tensor, octaves: int = 7) -> tuple[tor
 
 
 def tree_field_sdf(px: torch.Tensor, py: torch.Tensor, pz: torch.Tensor, terr_h: torch.Tensor) -> torch.Tensor:
-    cell = 1.35
+    cell = 1.45
     ix = torch.floor(px / cell)
     iz = torch.floor(pz / cell)
-    rx = hash21(ix + 13.7, iz + 13.7)
-    rz = hash21(ix + 91.3, iz + 91.3)
-    cx = (ix + 0.5 + 0.35 * (rx - 0.5)) * cell
-    cz = (iz + 0.5 + 0.35 * (rz - 0.5)) * cell
+    rx = hash31(ix, iz, torch.full_like(ix, 17.3))
+    rz = hash31(ix, iz, torch.full_like(ix, 73.9))
+    cx = (ix + 0.5 + 0.58 * (rx - 0.5)) * cell
+    cz = (iz + 0.5 + 0.58 * (rz - 0.5)) * cell
 
     base_h, _, _ = fbm_terrain(cx, cz, octaves=4)
-    h_scale = 0.55 + 0.55 * hash21(ix + 207.1, iz + 207.1)
-    w_scale = 0.42 + 0.22 * hash21(ix + 55.9, iz + 55.9)
+    h_scale = 0.50 + 0.65 * hash31(ix, iz, torch.full_like(ix, 207.1))
+    w_scale = 0.40 + 0.25 * hash31(ix, iz, torch.full_like(ix, 55.9))
 
     lx = px - cx
     ly = py - (base_h + 0.55 * h_scale)

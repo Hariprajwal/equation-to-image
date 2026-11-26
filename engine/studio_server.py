@@ -254,10 +254,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="field">
         <label>Equation Codec</label>
         <select id="encMode">
-          <option value="hybrid" selected>hybrid (Trig Macro + RFF-FINER)</option>
+          <option value="latent_inr" selected>latent_inr (Cool-Chic Grid — Sharp Portraits/Text)</option>
+          <option value="hybrid">hybrid (Trig Macro + Octave-FINER)</option>
           <option value="trig">trig (Instant Closed-Form Cosine)</option>
           <option value="gaussian">gaussian (2D Brushstrokes + GLSL)</option>
-          <option value="finer">finer (Multi-Scale Neural Eq)</option>
+          <option value="finer">finer (Octave-FINER Neural Eq)</option>
         </select>
       </div>
       <div class="field">
@@ -755,7 +756,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     macro_b64 = None
                     if "R_base =" in eq_text:
                         macro_eq = "\n".join(
-                            [l for l in eq_text.splitlines() if not l.startswith("@FINER") and not l.startswith("R =") and not l.startswith("G =") and not l.startswith("B =")]
+                            [l for l in eq_text.splitlines() if not l.startswith("@FINER") and not l.startswith("@GRID") and not l.startswith("R =") and not l.startswith("G =") and not l.startswith("B =")]
                             + ["R = R_base", "G = G_base", "B = B_base"]
                         )
                         macro_img = eqimg_engine.decode_equation_to_image(macro_eq, width=W, height=H)

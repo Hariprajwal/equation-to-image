@@ -804,6 +804,209 @@ def unpack_and_eval_finer(payload: str, coords_np: np.ndarray, chunk: int = 3276
 
 
 # ---------------------------------------------------------------------------
+# Stage 3 Codec: Continuous Multi-Scale Latent Grid + Micro-MLP (Cool-Chic Lite)
+# ---------------------------------------------------------------------------
+
+_GRID_SIZES = (8, 16, 32, 64)
+_GRID_CHANS = 2
+
+
+def fit_latent_grid_inr(
+    coords_np: np.ndarray,
+    target_np01: np.ndarray,
+    H: int,
+    W: int,
+    steps: int = 360,
+    lr: float = 1.5e-2,
+    batch_size: int = 4096,
+) -> dict[str, Any]:
+    """
+    Cool-Chic / Instant-NGP inspired continuous bilinear latent pyramid + tiny synthesis MLP.
+    Localizes sharp typography & edges cleanly without global sine ringing.
+    """
+    torch, nn = _try_import_torch()
+    if torch is None:
+        raise RuntimeError("PyTorch required for latent_inr encoding (decoding is pure NumPy).")
+
+    class GridSynthesisNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.grids = nn.ParameterList(
+                [nn.Parameter(torch.randn(g, g, _GRID_CHANS) * 0.05) for g in _GRID_SIZES]
+            )
+            in_d = 2 + len(_GRID_SIZES) * _GRID_CHANS
+            self.net = nn.Sequential(
+                nn.Linear(in_d, 24),
+                nn.SiLU(),
+                nn.Linear(24, 24),
+                nn.SiLU(),
+                nn.Linear(24, 3),
+            )
+
+        def sample_feats(self, xy):
+            feats = [xy]
+            x01 = torch.clamp((xy[:, 0] + 1.0) * 0.5, 0.0, 1.0)
+            y01 = torch.clamp((1.0 - xy[:, 1]) * 0.5, 0.0, 1.0)
+            for grid, g_size in zip(self.grids, _GRID_SIZES):
+                gx = x01 * (g_size - 1.0)
+                gy = y01 * (g_size - 1.0)
+                ix0 = torch.floor(gx).long()
+                iy0 = torch.floor(gy).long()
+                ix1 = torch.clamp(ix0 + 1, max=g_size - 1)
+                iy1 = torch.clamp(iy0 + 1, max=g_size - 1)
+                wx = (gx - ix0.float()).unsqueeze(-1)
+                wy = (gy - iy0.float()).unsqueeze(-1)
+                c00 = grid[iy0, ix0]
+                c10 = grid[iy0, ix1]
+                c01 = grid[iy1, ix0]
+                c11 = grid[iy1, ix1]
+                interp = (
+                    c00 * (1.0 - wx) * (1.0 - wy)
+                    + c10 * wx * (1.0 - wy)
+                    + c01 * (1.0 - wx) * wy
+                    + c11 * wx * wy
+                )
+                feats.append(interp)
+            return torch.cat(feats, dim=-1)
+
+        def forward(self, xy):
+            return self.net(self.sample_feats(xy))
+
+    coords = torch.from_numpy(coords_np.astype(np.float32))
+    target = torch.from_numpy(target_np01.astype(np.float32))
+    N = coords.shape[0]
+    bs = min(batch_size, N)
+
+    torch.manual_seed(42)
+    model = GridSynthesisNet()
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
+
+    for step in range(steps):
+        opt.zero_grad()
+        if bs < N and step < int(steps * 0.85):
+            idx = torch.randint(0, N, (bs,))
+            pred = model(coords[idx])
+            loss = torch.mean((pred - target[idx]) ** 2) + 0.03 * torch.mean(torch.abs(pred - target[idx]))
+        else:
+            pred = model(coords)
+            mse = torch.mean((pred - target) ** 2)
+            p_img = pred.reshape(H, W, 3)
+            t_img = target.reshape(H, W, 3)
+            grad_loss = torch.mean(torch.abs((p_img[:, 1:] - p_img[:, :-1]) - (t_img[:, 1:] - t_img[:, :-1]))) + torch.mean(
+                torch.abs((p_img[1:, :] - p_img[:-1, :]) - (t_img[1:, :] - t_img[:-1, :]))
+            )
+            loss = mse + 0.04 * grad_loss
+        loss.backward()
+        opt.step()
+        sched.step()
+
+    linears = [m for m in model.net if isinstance(m, nn.Linear)]
+    return {
+        "grids": [g.detach().cpu().numpy().astype(np.float32) for g in model.grids],
+        "weights": [l.weight.detach().cpu().numpy().astype(np.float32) for l in linears],
+        "biases": [l.bias.detach().cpu().numpy().astype(np.float32) for l in linears],
+    }
+
+
+def pack_grid_payload(model_dict: dict[str, Any]) -> str:
+    meta = {"gs": list(_GRID_SIZES), "gc": _GRID_CHANS, "gt": [], "mt": []}
+    blob = bytearray()
+    for g in model_dict["grids"]:
+        max_abs = max(float(np.max(np.abs(g))), 1e-8)
+        sc = np.float16(max_abs / 127.0)
+        q = np.clip(np.round(g / float(sc)), -127, 127).astype(np.int8)
+        meta["gt"].append(list(g.shape))
+        blob.extend(np.array([sc], dtype=np.float16).tobytes())
+        blob.extend(q.tobytes())
+
+    for w, b in zip(model_dict["weights"], model_dict["biases"]):
+        max_abs = np.maximum(np.max(np.abs(w), axis=1, keepdims=True), 1e-8)
+        sc = (max_abs / 127.0).astype(np.float16)
+        q = np.clip(np.round(w / sc.astype(np.float32)), -127, 127).astype(np.int8)
+        meta["mt"].append(["q8", list(w.shape)])
+        blob.extend(sc.tobytes())
+        blob.extend(q.tobytes())
+
+        bf16 = b.astype(np.float16)
+        meta["mt"].append(["f16", list(b.shape)])
+        blob.extend(bf16.tobytes())
+
+    hdr = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    raw = len(hdr).to_bytes(2, "little") + hdr + bytes(blob)
+    comp = zlib.compress(raw, level=9)
+    return "EQIMG_GRID_V1:" + base64.b85encode(comp).decode("ascii")
+
+
+def unpack_and_eval_grid(payload: str, coords_np: np.ndarray, chunk: int = 32768) -> np.ndarray:
+    """100% pure-NumPy continuous bilinear evaluator for EQIMG_GRID_V1."""
+    b85 = payload.split("EQIMG_GRID_V1:", 1)[1].strip()
+    raw = zlib.decompress(base64.b85decode(b85.encode("ascii")))
+    hdr_len = int.from_bytes(raw[:2], "little")
+    meta = json.loads(raw[2 : 2 + hdr_len].decode("utf-8"))
+    buf = memoryview(raw)[2 + hdr_len :]
+
+    offset = 0
+    grids: list[np.ndarray] = []
+    for shape in meta["gt"]:
+        sc = float(np.frombuffer(buf[offset : offset + 2], dtype=np.float16)[0])
+        offset += 2
+        cnt = int(np.prod(shape))
+        q = np.frombuffer(buf[offset : offset + cnt], dtype=np.int8).reshape(shape).astype(np.float32)
+        offset += cnt
+        grids.append(q * sc)
+
+    weights: list[np.ndarray] = []
+    biases: list[np.ndarray] = []
+    for kind, shape in meta["mt"]:
+        if kind == "q8":
+            sc_cnt = shape[0]
+            sc = np.frombuffer(buf[offset : offset + sc_cnt * 2], dtype=np.float16).reshape(shape[0], 1).astype(np.float32)
+            offset += sc_cnt * 2
+            q_cnt = shape[0] * shape[1]
+            q = np.frombuffer(buf[offset : offset + q_cnt], dtype=np.int8).reshape(shape).astype(np.float32)
+            offset += q_cnt
+            weights.append(q * sc)
+        else:
+            cnt = int(np.prod(shape))
+            arr = np.frombuffer(buf[offset : offset + cnt * 2], dtype=np.float16).reshape(shape).astype(np.float32)
+            offset += cnt * 2
+            biases.append(arr)
+
+    def _silu(u: np.ndarray) -> np.ndarray:
+        return u / (1.0 + np.exp(-np.clip(u, -40.0, 40.0)))
+
+    outs = []
+    coords_f = coords_np.astype(np.float32)
+    for i in range(0, coords_f.shape[0], chunk):
+        xy = coords_f[i : i + chunk]
+        x01 = np.clip((xy[:, 0] + 1.0) * 0.5, 0.0, 1.0)
+        y01 = np.clip((1.0 - xy[:, 1]) * 0.5, 0.0, 1.0)
+        feats = [xy]
+        for g, g_size in zip(grids, meta["gs"]):
+            gx = x01 * (g_size - 1.0)
+            gy = y01 * (g_size - 1.0)
+            ix0 = np.floor(gx).astype(np.int64)
+            iy0 = np.floor(gy).astype(np.int64)
+            ix1 = np.minimum(ix0 + 1, g_size - 1)
+            iy1 = np.minimum(iy0 + 1, g_size - 1)
+            wx = (gx - ix0)[:, None]
+            wy = (gy - iy0)[:, None]
+            interp = (
+                g[iy0, ix0] * (1.0 - wx) * (1.0 - wy)
+                + g[iy0, ix1] * wx * (1.0 - wy)
+                + g[iy1, ix0] * (1.0 - wx) * wy
+                + g[iy1, ix1] * wx * wy
+            )
+            feats.append(interp)
+        h = np.concatenate(feats, axis=-1)
+        for l_idx in range(len(weights) - 1):
+            h = _silu(h @ weights[l_idx].T + biases[l_idx])
+        outs.append(h @ weights[-1].T + biases[-1])
+    return np.concatenate(outs, axis=0)
+
+
+# ---------------------------------------------------------------------------
 # Unified Encode & Universal Decode Pipeline
 # ---------------------------------------------------------------------------
 
@@ -912,6 +1115,25 @@ def encode_image_to_equation(
                 "B = B_base + FINER_B",
             ]
         )
+    elif mode == "latent_inr":
+        # Stage 1: Instant Closed-Form 2D Cosine Macro Equation + Stage 2: Continuous Latent Pyramid
+        t_lines, macro_pred, glsl_code = fit_trig_dct_equation(
+            t_flat, H, W, num_terms=min(trig_terms, 48), var_names=("R_base", "G_base", "B_base")
+        )
+        doc_lines.extend(t_lines)
+        residual_target = t_flat - macro_pred
+        g_dict = fit_latent_grid_inr(coords, residual_target, H=H, W=W, steps=finer_steps)
+        payload = pack_grid_payload(g_dict)
+        doc_lines.extend(
+            [
+                "",
+                "# Stage 2: Continuous Multi-Resolution Bilinear Latent Grid + Micro-MLP",
+                f"@GRID {payload}",
+                "R = R_base + GRID_R",
+                "G = G_base + GRID_G",
+                "B = B_base + GRID_B",
+            ]
+        )
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
@@ -1000,12 +1222,21 @@ def _render_parametric_lines(
         return sx, sy
 
     if all(k in env for k in ("x1", "y1", "x2", "y2")):
-        sx1, sy1 = to_px(np.asarray(env["x1"], dtype=np.float64), np.asarray(env["y1"], dtype=np.float64))
-        sx2, sy2 = to_px(np.asarray(env["x2"], dtype=np.float64), np.asarray(env["y2"], dtype=np.float64))
+        sx1, sy1 = to_px(
+            np.broadcast_to(np.asarray(env["x1"], dtype=np.float64), param_vals.shape),
+            np.broadcast_to(np.asarray(env["y1"], dtype=np.float64), param_vals.shape),
+        )
+        sx2, sy2 = to_px(
+            np.broadcast_to(np.asarray(env["x2"], dtype=np.float64), param_vals.shape),
+            np.broadcast_to(np.asarray(env["y2"], dtype=np.float64), param_vals.shape),
+        )
         for a, b, c, d in zip(sx1, sy1, sx2, sy2):
             draw.line([(float(a), float(b)), (float(c), float(d))], fill=(18, 24, 39), width=2)
     elif "x" in env and "y" in env:
-        sx, sy = to_px(np.asarray(env["x"], dtype=np.float64), np.asarray(env["y"], dtype=np.float64))
+        sx, sy = to_px(
+            np.broadcast_to(np.asarray(env["x"], dtype=np.float64), param_vals.shape),
+            np.broadcast_to(np.asarray(env["y"], dtype=np.float64), param_vals.shape),
+        )
         pts = [(float(a), float(b)) for a, b in zip(sx, sy)]
         draw.line(pts, fill=(37, 99, 235), width=3)
     else:
@@ -1033,6 +1264,7 @@ def decode_equation_to_image(
 
     meta_w, meta_h = 512, 512
     finer_payload = None
+    grid_payload = None
     math_lines: list[str] = []
 
     for raw in eq_text.splitlines():
@@ -1049,6 +1281,8 @@ def decode_equation_to_image(
                         meta_h = int(v)
         elif s.startswith("@FINER"):
             finer_payload = s.split(None, 1)[1]
+        elif s.startswith("@GRID"):
+            grid_payload = s.split(None, 1)[1]
         elif not s.startswith("#") and not s.startswith("//"):
             for part in s.split(";"):
                 p = part.strip()
@@ -1076,6 +1310,11 @@ def decode_equation_to_image(
         env["FINER_R"] = finer_out[:, :, 0]
         env["FINER_G"] = finer_out[:, :, 1]
         env["FINER_B"] = finer_out[:, :, 2]
+    if grid_payload is not None:
+        grid_out = unpack_and_eval_grid(grid_payload, coords).reshape(H, W, 3)
+        env["GRID_R"] = grid_out[:, :, 0]
+        env["GRID_G"] = grid_out[:, :, 1]
+        env["GRID_B"] = grid_out[:, :, 2]
 
     last_var: str | None = None
     implicit_fields: list[np.ndarray] = []
@@ -1138,11 +1377,11 @@ def main() -> None:
 
     p_enc = sub.add_parser("encode", help="Encode an image into a pasteable equation")
     p_enc.add_argument("--input", type=Path, required=True)
-    p_enc.add_argument("--mode", choices=["trig", "gaussian", "finer", "hybrid"], default="hybrid")
+    p_enc.add_argument("--mode", choices=["trig", "gaussian", "finer", "hybrid", "latent_inr"], default="hybrid")
     p_enc.add_argument("--max-side", type=int, default=160)
     p_enc.add_argument("--gaussians", type=int, default=64)
     p_enc.add_argument("--trig-terms", type=int, default=64)
-    p_enc.add_argument("--finer-dim", type=int, default=48)
+    p_enc.add_argument("--finer-dim", type=int, default=56)
     p_enc.add_argument("--steps", type=int, default=420)
     p_enc.add_argument("--out", type=Path, required=True)
 
@@ -1156,11 +1395,11 @@ def main() -> None:
 
     p_rt = sub.add_parser("roundtrip", help="Encode -> save equation -> decode from equation at 1x/2x/4x")
     p_rt.add_argument("--input", type=Path, required=True)
-    p_rt.add_argument("--mode", choices=["trig", "gaussian", "finer", "hybrid"], default="hybrid")
+    p_rt.add_argument("--mode", choices=["trig", "gaussian", "finer", "hybrid", "latent_inr"], default="hybrid")
     p_rt.add_argument("--max-side", type=int, default=160)
     p_rt.add_argument("--gaussians", type=int, default=64)
     p_rt.add_argument("--trig-terms", type=int, default=64)
-    p_rt.add_argument("--finer-dim", type=int, default=48)
+    p_rt.add_argument("--finer-dim", type=int, default=56)
     p_rt.add_argument("--steps", type=int, default=420)
     p_rt.add_argument("--out-dir", type=Path, required=True)
 

@@ -1,4 +1,8 @@
-# EQIMG — Bidirectional Equation ↔ Image Generation & Compression Engine
+# EQIMG — Bidirectional Equation ↔ Image Engine
+
+<p align="center">
+  <img src="outputs/readme_showcase.png" alt="EQIMG Visual Showcase" width="100%" />
+</p>
 
 > **Turn any painting or photograph into a compact, resolution-independent mathematical representation $f(x, y) \rightarrow (R, G, B)$ — and paste any mathematical equation back into the engine to render it at arbitrary resolution ($1\times, 2\times, 4\times, 8\times+$).**
 
@@ -7,34 +11,44 @@
 ## Key Capabilities
 
 ### 1. Painting $\rightarrow$ Equation (Inverse Encoder & Compression)
-Decomposes any raster image into a self-contained `.eqimg.txt` equation file (plus Shadertoy GLSL export):
+Decomposes any raster image into a self-contained `.eqimg.txt` equation artifact (with Shadertoy GLSL export where applicable):
 
-* **`hybrid` (Neuro-Symbolic Multi-Scale Codec — Default):**
-  1. **Stage 1 (Instant Closed-Form Macro Equation):** Extracts the top-$K$ 2D Cosine trigonometric harmonics via orthogonal 2D DCT-II (`scipy.fft.dctn`) in milliseconds, yielding human-readable `R_base`, `G_base`, `B_base` formulas.
-  2. **Stage 2 (Octave-FINER High-Frequency Residual):** Fits an octave-lifted (`k = 1, 2, 4, 8`) variable-periodic **FINER** network $\sin(\omega_0(|u|+1)u)$ with spatial gradient loss on the residual $\Delta(x, y) = I(x, y) - f_{\text{base}}(x, y)$, quantized to symmetric per-row `int8` + `fp16` + `zlib` (`EQIMG_FINER_V3`).
-* **`trig` (100% Closed-Form Trigonometric Series):** Zero neural weights; outputs pure $\cos(\pi u s_x)\cos(\pi v s_y)$ expansions in `< 0.5s` plus standalone GLSL.
-* **`gaussian` (Closed-Form 2D Anisotropic Brushstrokes):** Uses 4-stage residual pursuit + Adam to fit rotated 2D elliptical Gaussians over a linear color plane, serialized in energy order (`g0`, `g1`, ...) + Shadertoy GLSL.
-* **`finer` (Pure Octave-Lifted FINER INR):** Standalone periodic neural equation with pure-NumPy decoding (`EQIMG_FINER_V3`).
+* **`latent_inr` (Cool-Chic–Inspired Multi-Resolution Continuous Bilinear Pyramid + Micro-MLP):**
+  * **Stage 1:** Instant closed-form 2D Cosine macro field (`trig`) capturing global illumination and background gradients.
+  * **Stage 2:** Continuous bilinear feature grids (`8×8`, `16×16`, `32×32`, `64×64`, 2 channels/level) + tiny `10 → 24 → 24 → 3` SiLU synthesis MLP (`EQIMG_GRID_V1`), localized so sharp typography and edges avoid global sine ringing (`0.8654` SSIM on `160×160` portrait benchmark).
+* **`hybrid` (Neuro-Symbolic Multi-Scale Codec):**
+  * **Stage 1:** Orthogonal 2D DCT-II top-$K$ cosine harmonics (`R_base`, `G_base`, `B_base`).
+  * **Stage 2:** Octave-lifted (`k = 1, 2, 4, 8`) **FINER** variable-periodic MLP $\sin(\omega_0(|u|+1)u)$ with spatial gradient loss, quantized to symmetric `int8` + `fp16` + `zlib` (`EQIMG_FINER_V3`).
+* **`trig` (100% Closed-Form Trigonometric Series):** Zero neural weights; outputs pure $\cos(\pi u s_x)\cos(\pi v s_y)$ expansions in `< 0.2s` + Shadertoy GLSL.
+* **`gaussian` (Closed-Form 2D Anisotropic Brushstrokes):** 4-stage residual pursuit fitting rotated elliptical 2D Gaussians over a linear color plane + Shadertoy GLSL.
+* **`finer` (Standalone Octave-FINER INR):** Pure coordinate-based periodic representation with pure-NumPy decoding.
 
 ### 2. Equation $\rightarrow$ Image (Universal Sandboxed Engine)
-Built on an AST-whitelisted vectorized NumPy math evaluator (`engine/eqimg_engine.py`) with **zero arbitrary `eval()`** and **zero PyTorch/CUDA runtime requirement for decoding**:
+Built on an AST-whitelisted vectorized NumPy evaluator (`engine/eqimg_engine.py`) with **zero arbitrary `eval()`** and **zero PyTorch/CUDA DLL requirement for decoding**:
 
-| Input Paradigm | Example Pasted Equation | Rendering Method |
+| Paradigm | Example Pasted Equation | Rendering Method |
 | :--- | :--- | :--- |
-| **RGB Vector Equations** | `R = ...; G = ...; B = ...` or `H0/H1/H2` + `yclamp(...)` | Direct RGB channel evaluation (`[0,1]` or `[0,255]`) |
-| **Scalar Equations** | `sin(12*sqrt(x^2+y^2) - 4*atan2(y,x))*e^(-0.8*(x^2+y^2))` | Mapped via Inigo Quilez's Cosine Palette / Inferno / Grayscale |
+| **RGB Vector Field** | `R = ...; G = ...; B = ...` or `H0/H1/H2` + `yclamp(...)` | Direct RGB channel evaluation (`[0,1]` or `[0,255]`) |
+| **Scalar Field** | `sin(12*sqrt(x^2+y^2) - 4*atan2(y,x))*e^(-0.8*(x^2+y^2))` | Inigo Quilez Cosine Palette / Inferno / Grayscale |
 | **Implicit Curves** | `((1.3*x)^2 + (1.3*y)^2 - 1)^3 - (1.3*x)^2*(1.3*y)^3 = 0` | Screen-space SDF distance estimation $\lvert F\rvert / \lvert\nabla F\rvert$ |
-| **Parametric Art** | `i = 1..500; x1 = ...; y1 = ...; x2 = ...; y2 = ...` | Supersampled anti-aliased geometric line / curve rasterizer |
-| **Fractals** | `mandelbrot(x*1.5 - 0.5, y*1.5, 90)` or `julia(...)` | Vectorized continuous escape-time smoothing |
-| **Encoded Paintings** | Any `.eqimg.txt` output from the encoder | Pure-NumPy macro + `EQIMG_FINER_V3` evaluation at any $W \times H$ |
+| **Parametric Art** | `i = 1..500; x1 = ...; y1 = ...; x2 = ...; y2 = ...` | $2\times$ supersampled anti-aliased line/curve rasterizer |
+| **Escape-Time Fractals** | `mandelbrot(x*1.5 - 0.5, y*1.5, 90)` / `julia(...)` | Vectorized continuous escape-time smoothing |
+| **Encoded Paintings** | Any `.eqimg.txt` output from the encoder | Pure-NumPy macro + `EQIMG_FINER_V3` / `EQIMG_GRID_V1` evaluation |
 
-Supports standard mathematical notation automatically (`^`, implicit multiplication like `8x`, `e^(...)`, `pi`, `atan2`, `smoothstep`, `mix`, `fract`, `yclamp`).
+Automatically normalizes standard math notation (`^`, implicit multiplication `8x`, `e^(...)`, `pi`, `atan2`, `smoothstep`, `mix`, `fract`, `yclamp`).
 
 ### 3. Interactive Web Studio (`start.bat`)
-* **Split Studio Workspace** (`Painting → Equation Decomposer` + `Equation → Image Live Engine`)
-* **Interactive Before/After Swipe Slider**, Macro Equation layer viewer, and $4\times$ error difference heatmap
-* **Live Auto-Render**, scroll-wheel infinite zoom & drag-pan viewport, and `256px`–`2048px` PNG export
-* One-click **Shadertoy GLSL** export and `.eqimg.txt` download
+* **Split Studio Workspace:** Painting $\rightarrow$ Equation Decomposer + Equation $\rightarrow$ Image Live Engine
+* **Visual Layer Inspector:** Interactive Before/After Swipe Slider, Target, Macro Equation Layer, Reconstructed, and $4\times$ Error Heatmap
+* **Live Game-Engine Viewport:** Real-time auto-render, mouse-wheel zoom, drag-pan, and `256px`–`2048px` export
+
+---
+
+## Visual Gallery (Rendered Purely From Equations)
+
+| Procedural GLSL Landscape | Implicit Algebraic Heart | Mandelbrot Escape-Time | Harmonic Wave Scalar |
+| :---: | :---: | :---: | :---: |
+| ![Procedural Landscape](outputs/sample_landscape.png) | ![Implicit Heart](outputs/gallery_heart.png) | ![Mandelbrot Fractal](outputs/gallery_mandelbrot.png) | ![Wave Interference](outputs/gallery_wave.png) |
 
 ---
 
@@ -45,6 +59,9 @@ Double-click **`start.bat`** to start the EQIMG Studio Web Engine at **`http://1
 
 ### CLI Usage
 ```bash
+# Install dependencies
+pip install -r requirements.txt
+
 # 1. Encode a painting/image into a pasteable equation
 python engine/eqimg_engine.py encode --input outputs/sample_landscape.png --mode hybrid --out outputs/my_painting.eqimg.txt
 
@@ -52,14 +69,17 @@ python engine/eqimg_engine.py encode --input outputs/sample_landscape.png --mode
 python engine/eqimg_engine.py decode --eq-file outputs/my_painting.eqimg.txt --width 1024 --height 1024 --out outputs/recon_4x.png
 
 # 3. Decode any raw math formula directly
-python engine/eqimg_engine.py decode --paste "sin(12*sqrt(x^2+y^2)-4*atan2(y,x))*e^(-0.8*(x^2+y^2))" --width 512 --height 512 --out outputs/wave.png
+python engine/eqimg_engine.py decode --paste "((1.3*x)^2 + (1.3*y)^2 - 1)^3 - (1.3*x)^2 * (1.3*y)^3 = 0" --width 640 --height 360 --out outputs/heart.png
 
 # 4. Full round-trip benchmark (encode -> reload equation text -> render 1x/2x/4x -> PSNR/SSIM)
-python engine/eqimg_engine.py roundtrip --input outputs/sample_astronaut.png --mode hybrid --out-dir outputs/roundtrip_test
+python engine/eqimg_engine.py roundtrip --input outputs/sample_astronaut.png --mode latent_inr --out-dir outputs/roundtrip_test
 ```
 
-### Research Prototypes
+### Research Prototypes & Tests
 ```bash
+# Run automated engine & security sandbox tests
+python -m unittest discover -s tests -v
+
 # Parametric line-segment art & smooth double-exponential quantizer pixel paintings
 python prototypes/parametric_pixel_art.py --out-dir outputs --size 768
 
@@ -85,7 +105,17 @@ python prototypes/symbolic_equation_search.py --synthetic --image outputs/sample
 | `eqimg_engine` (`gaussian`, `K=64`) | `sample_landscape.png` (`144×81`) | `3,244 B` zlib (`2.225 BPP`) | `10.79×` / `6.28×` | `27.44 dB` / `0.6624` |
 | `eqimg_engine` (`hybrid` Octave-FINER) | `sample_landscape.png` (`160×90`) | `6,659 B` zlib (`3.699 BPP`) | `6.49×` / `3.70×` | **`32.98 dB` / `0.8965`** |
 | `eqimg_engine` (`hybrid` Octave-FINER) | `sample_astronaut.png` (`144×144`) | `6,731 B` zlib (`2.597 BPP`) | `9.24×` / `6.00×` | `24.39 dB` / `0.7796` |
+| `eqimg_engine` (`latent_inr` Bilinear Grid) | `sample_astronaut.png` (`160×160`) | `12,338 B` zlib (`3.856 BPP`) | `6.22×` / `3.95×` | `24.20 dB` / **`0.8654`** |
 | Symbolic EQL (`symbolic_equation_search.py`) | Synthetic closed-form (`80×80`) | `2,317 B` (`56` active terms) | — | `39.79 dB` |
+
+---
+
+## World-Class Roadmap (Research & Engineering Frontier)
+
+1. **2D Gabor Wavelet Splatting (`GaborSplatting`):** Augment Stage 1 rotated Gaussians with cosine frequency carriers $\cos(\omega_k u_k + \phi_k)$ so a single explicit readable term captures textured edges, foliage, and stripes.
+2. **Meta-Learned Fast Encoding (`COIN++` Style):** Learn a shared base modulation network across diverse paintings/photos so per-image encoding converges in `< 1s` (`30–50` adaptation steps instead of `400`).
+3. **WebGPU / WGSL Real-Time Engine:** Compile parsed equations and `EQIMG_GRID_V1` / `EQIMG_FINER_V3` kernels directly to WebGPU compute/fragment shaders in `studio_server.py` for 60+ FPS smooth pan & infinite zoom.
+4. **VLM + Symbolic Scene Decomposition (`SEIG` / `StarVector`):** Decompose images semantically into editable SDF geometry + procedural material shaders + compact residual fields.
 
 ---
 
@@ -94,6 +124,7 @@ python prototypes/symbolic_equation_search.py --synthetic --image outputs/sample
 ```text
 equation-to-image/
 ├── start.bat                                   # One-click Windows launcher for EQIMG Studio / CLI
+├── requirements.txt                            # Python dependencies
 ├── engine/
 │   ├── eqimg_engine.py                         # Core bidirectional encoder, AST decoder & roundtrip CLI
 │   └── studio_server.py                        # Zero-dependency interactive Web Studio HTTP server
@@ -102,25 +133,19 @@ equation-to-image/
 │   ├── procedural_landscape.glsl               # Shadertoy fragment shader (C1 noise, fBm, SDF trees, clouds)
 │   ├── procedural_landscape_renderer.py        # Vectorized PyTorch CPU renderer for the landscape shader
 │   ├── inr_compression_benchmark.py            # SIREN vs. FINER compression, 4x SR, & GLSL exporter
-│   └── symbolic_equation_search.py             # Differentiable Equation Learner (EQL) formula discovery
+│   ├── symbolic_equation_search.py             # Differentiable Equation Learner (EQL) formula discovery
+│   └── generate_showcase.py                    # Generates gallery pieces & outputs/readme_showcase.png
+├── tests/
+│   └── test_engine.py                          # Unit tests for AST sandbox, codecs, and syntax parser
 ├── references/
 │   └── procedural_landscape_notes.md           # Chapter-indexed notes & transcript from procedural math study
-└── outputs/                                    # Starter sample targets and preset equations
+└── outputs/                                    # Visual showcase, gallery renders & sample preset equations
 ```
-
----
-
-## Dependencies
-
-* Python 3.10+
-* `numpy`, `scipy`, `pillow`, `scikit-image`, `matplotlib`
-* `torch` (optional for `trig` & all `decode` operations; used for GPU/CPU gradient optimization in `gaussian`, `finer`, and `hybrid` modes with pure-NumPy fallback for `Octave-FINER`)
 
 ---
 
 ## Inspiration & Academic Foundations
 
-This project builds on ideas from procedural mathematical art, demoscene shaders, and Implicit Neural Representations:
-* **Iñigo Quilez** — Procedural SDFs, analytical noise derivatives, fBm terrain/clouds, and cosine color palettes (*"I painted a Landscape with Mathematics"*, Shadertoy `4ttSWf`).
+* **Iñigo Quilez** — Procedural SDFs, analytical noise derivatives, fBm terrain/clouds, and cosine palettes (*"I painted a Landscape with Mathematics"*, Shadertoy `4ttSWf`).
 * **Hamid Naderi Yeganeh** — Parametric trigonometric line art (*"A Bird in Flight"*) and nested trigonometric/exponential pixel networks with analytic clamping.
-* **INR & Neural Compression Literature** — *SIREN* (Sitzmann et al., 2020), *FINER* (Liu et al., CVPR 2024), *COIN / COIN++* (Dupont et al., 2021–2022), *WIRE* (Saragadam et al., 2023), *Cool-Chic*, and *2D Gaussian / Gabor Splatting* (*GaussianImage*).
+* **INR & Neural Compression Research** — *SIREN* (Sitzmann et al., 2020), *FINER* (Liu et al., CVPR 2024), *COIN / COIN++* (Dupont et al., 2021–2022), *WIRE* (Saragadam et al., 2023), *Cool-Chic*, and *GaussianImage* (2D Gaussian Splatting).
