@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Keep starter sample presets in outputs/, ignore heavy benchmark scratch artifacts
+outputs/inr_benchmark/
+outputs/symbolic_eql/
+outputs/roundtrip_*/
+outputs/cli_roundtrip/
+outputs/test_*.png
+outputs/*_2x*.png
+outputs/*_4x*.png
+outputs/yeganeh_redecoded_1024.png
+outputs/decoded_custom_*.png

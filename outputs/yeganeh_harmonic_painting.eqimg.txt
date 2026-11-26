@@ -1,0 +1,15 @@
+# Yeganeh-Style Closed-Form Pixel Painting Equation (evaluated via eqimg_engine.py decode)
+@META width=768 height=768 mode=raw
+r = sqrt(x**2 + y**2) + 1e-9
+theta = atan2(y, x)
+u = x + 0.22*sin(4.0*y + 1.5*cos(3.0*x))
+v = y + 0.22*cos(4.0*x - 1.5*sin(3.0*y))
+wave = sin(9.0*r - 5.0*theta + 2.2*sin(6.0*u*v))
+halo = exp(-3.2*(r - 0.52)**2)
+horizon = exp(-5.5*(y + 0.18 - 0.12*sin(5.0*x))**2)
+H0 = 0.08 + 0.55*halo*(0.5 + 0.5*cos(3.0*theta + 4.0*r)) + 0.42*horizon + 0.16*wave*exp(-1.5*r)
+H1 = 0.10 + 0.36*halo*(0.5 + 0.5*sin(5.0*theta - 6.0*r)) + 0.28*horizon + 0.24*exp(-2.2*(u**2 + v**2))*(0.5 + 0.5*wave)
+H2 = 0.22 + 0.48*exp(-1.8*r**2)*(0.5 - 0.5*wave) + 0.25*(0.5 + 0.5*cos(7.0*u - 5.0*v))
+R = yclamp(H0)
+G = yclamp(H1)
+B = yclamp(H2)
