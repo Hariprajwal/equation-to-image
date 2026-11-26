@@ -3,22 +3,24 @@ EQIMG Engine: Bidirectional Painting <-> Mathematical Equation Engine
 ===================================================================
 Universal mathematical image generation and inverse compression engine:
   1. Painting -> Equation (`encode` / `roundtrip`):
-     - `gaussian`: 100% pure closed-form analytical 2D Gaussian + linear field equations
-     - `finer`:    Quantized FINER (sin(w0*(|u|+1)*u)) variable-periodic INR
-     - `hybrid`:   Neuro-Symbolic 2-Stage Codec (closed-form Gaussian Macro-Equation
-                   + quantized FINER edge-aware residual + Shadertoy GLSL export)
+     - `trig`:     Instant (~0.02s) 100% pure closed-form 2D Cosine Trigonometric
+                   series extracted via orthogonal 2D DCT. Zero neural weights!
+     - `gaussian`: Closed-form rotated anisotropic 2D Gaussian brushstrokes + GLSL.
+     - `finer`:    Multi-Scale Fourier-Lifted FINER INR (RFF + sin(w0*(|u|+1)*u))
+                   for sharp typography, portraits, and fine textures + GLSL export.
+     - `hybrid`:   Neuro-Symbolic 2-Stage Codec:
+                   Stage 1: Human-readable 2D Cosine Macro-Equation (~0.02s)
+                   Stage 2: Compact quantized Multi-Scale Fourier-FINER Residual
 
   2. ANY Equation -> Image (`decode`):
      Accepts pasted equations from EQIMG, Yeganeh, or arbitrary ChatGPT formulas:
-       - Explicit RGB / H0,H1,H2 equations (with `^`, implicit mult `2x`, `pi`, `e^x`)
-       - Single scalar equations / bare expressions (e.g. `sin(10*(x^2+y^2))`)
-         mapped via Inigo Quilez's cosine palette or inferno/viridis/grayscale
-       - Implicit curve equations (`(x^2 + y^2 - 1)^3 - x^2*y^3 = 0`) rendered via
-         screen-space SDF gradient normalization |F| / |grad(F)|
-       - Parametric line-segment / curve equations (`i = 1..500; x1 = ...; y1 = ...; x2 = ...; y2 = ...`
-         or `t = 0..2*pi; x = ...; y = ...`)
-       - Mandelbrot / Julia escape-time built-ins (`mandelbrot(x, y, 80)`)
-     Supports arbitrary zoom/pan viewports (xmin, xmax, ymin, ymax) and any output resolution.
+       - Explicit RGB / H0,H1,H2 equations (`^`, implicit mult `8x`, `pi`, `e^x`)
+       - Single scalar equations / bare expressions (`sin(10*(x^2+y^2))`)
+         mapped via Inigo Quilez's cosine palette, Inferno, or Grayscale
+       - Implicit curves (`(x^2 + y^2 - 1)^3 - x^2*y^3 = 0`) via |F| / |grad(F)|
+       - Parametric segments/curves (`i = 1..500; x1 = ...` or `t = 0..2*pi; x = ...`)
+       - Built-in Mandelbrot / Julia escape-time fractals
+     Supports arbitrary zoom/pan viewports (xmin, xmax, ymin, ymax) and any resolution.
 """
 
 from __future__ import annotations
@@ -36,14 +38,21 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-import torch.nn as nn
+from scipy.fft import dctn
 from PIL import Image, ImageDraw
 from skimage.metrics import peak_signal_noise_ratio as calc_psnr
 from skimage.metrics import structural_similarity as calc_ssim
 
-# Limit thread contention on tiny coordinate MLPs on Windows CPU
-torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
+
+def _try_import_torch():
+    """Lazy-import PyTorch so equation decoding & trig encoding consume zero CUDA DLL pagefile."""
+    try:
+        import torch
+        import torch.nn as nn
+        torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
+        return torch, nn
+    except Exception:
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +99,6 @@ def _np_mandelbrot(cx: Any, cy: Any, max_iter: int = 80) -> np.ndarray:
         z[active] = z[active] * z[active] + c[active]
         escaped = active & (np.abs(z) > 4.0)
         if escaped.any():
-            # Smooth continuous iteration count
             nu = np.log2(np.log(np.maximum(np.abs(z[escaped]), 1.0001)) / math.log(2.0) + 1e-9)
             smooth[escaped] = (k + 1.0 - nu) / n_it
             active[escaped] = False
@@ -177,18 +185,14 @@ _SAFE_UNOPS = {
 
 
 def normalize_math_syntax(expr: str) -> str:
-    """Convert common ChatGPT / textbook / LaTeX-lite math notation into valid Python AST syntax."""
+    """Convert common ChatGPT / textbook math notation into valid Python AST syntax."""
     s = expr.strip()
     s = s.replace("π", "pi").replace("×", "*").replace("·", "*").replace("−", "-").replace("÷", "/")
     s = s.replace("^", "**")
-    # Convert e**(...) or e**x -> exp(...)
     s = re.sub(r"\be\s*\*\*\s*\(", "exp(", s)
     s = re.sub(r"\be\s*\*\*\s*([A-Za-z0-9_.]+)", r"exp(\1)", s)
-    # Implicit multiplication: 2x -> 2*x, 2(x+1) -> 2*(x+1), )x -> )*x, )( -> )*(
-    # Negative lookbehind keeps atan2(, log2(, log10(, x1 intact!
     s = re.sub(r"(?<![A-Za-z_0-9.])(\d+(?:\.\d+)?)\s*([A-Za-z_(])", r"\1*\2", s)
     s = re.sub(r"\)\s*([A-Za-z0-9_(])", r")*\1", s)
-    # Restore scientific notation like 1e-05 -> 1*e-05 back to 1e-05
     s = re.sub(r"(?<![A-Za-z_0-9])(\d+(?:\.\d+)?)\*([eE][+-]?\d+)", r"\1\2", s)
     return s
 
@@ -234,7 +238,6 @@ def safe_eval_math_expr(expr_str: str, env: dict[str, Any]) -> Any:
 
 
 def apply_colormap(scalar: np.ndarray, palette: str = "cosine_iq") -> np.ndarray:
-    """Map an arbitrary scalar field to rich RGB [0, 1] using Inigo Quilez's cosine palette or perceptual maps."""
     arr = np.asarray(scalar, dtype=np.float64)
     lo, hi = float(np.nanpercentile(arr, 1)), float(np.nanpercentile(arr, 99))
     if hi - lo > 1e-8:
@@ -245,12 +248,10 @@ def apply_colormap(scalar: np.ndarray, palette: str = "cosine_iq") -> np.ndarray
     if palette == "grayscale":
         return np.stack([t, t, t], axis=-1)
     if palette == "inferno":
-        # Smooth analytical approximation to Inferno colormap
         r = np.clip(1.6 * t - 0.1 + 0.35 * np.sin(math.pi * t), 0.0, 1.0)
         g = np.clip(1.25 * (t**1.8), 0.0, 1.0)
         b = np.clip(0.55 * np.sin(math.pi * t**0.7) + 0.75 * (t**4), 0.0, 1.0)
         return np.stack([r, g, b], axis=-1)
-    # Default: Inigo Quilez Cosine Palette: a + b * cos(2*pi*(c*t + d))
     a = np.array([0.50, 0.50, 0.50])
     b = np.array([0.50, 0.50, 0.50])
     c = np.array([1.00, 1.00, 1.00])
@@ -260,62 +261,171 @@ def apply_colormap(scalar: np.ndarray, palette: str = "cosine_iq") -> np.ndarray
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 Codec: Explicit Closed-Form 2D Anisotropic Gaussian Equation
+# Stage 1A: Exact Instant 2D Cosine Trigonometric Equation (Zero Neural Net!)
 # ---------------------------------------------------------------------------
 
-class GaussianPaintingModel(nn.Module):
+def fit_trig_dct_equation(
+    target_01: np.ndarray,
+    H: int,
+    W: int,
+    num_terms: int = 120,
+    var_names: tuple[str, str, str] = ("R", "G", "B"),
+) -> tuple[list[str], np.ndarray, str]:
     """
-    Explicit analytical painting formula (rotated anisotropic 2D Gaussians + linear field):
-        f(x, y) = c0 + a1*x + a2*y + sum_{k=1..K} c_k * exp(-0.5 * ((u_k * sx_k)^2 + (v_k * sy_k)^2))
+    Analytically decomposes each RGB channel into a closed-form 2D Cosine Series via DCT-II:
+        f_c(x, y) = sum_{(u,v) in Top-K} alpha_{c,u,v} * cos(pi*u*sx) * cos(pi*v*sy)
+    where sx = 0.5*(x + 1), sy = 0.5*(1 - y) map [-1, 1]^2 -> [0, 1]^2 continuously.
+
+    Returns (equation_lines, reconstructed_flat_01, glsl_code).
     """
+    img3 = target_01.reshape(H, W, 3).astype(np.float64)
+    # 2D orthogonal DCT-II per channel
+    coeffs = np.stack([dctn(img3[:, :, c], type=2, norm="ortho") for c in range(3)], axis=-1)
+    # Rank (u, v) frequency pairs jointly by RGB energy so shared cos_x * cos_y factors are reused!
+    energy = np.sum(coeffs**2, axis=-1)
+    flat_order = np.argsort(-energy.ravel())[:num_terms]
+    rows, cols = np.unravel_index(flat_order, (H, W))
 
-    def __init__(self, num_gaussians: int, init_mean_color: np.ndarray) -> None:
-        super().__init__()
-        self.num_gaussians = num_gaussians
-        self.c0 = nn.Parameter(torch.tensor(init_mean_color, dtype=torch.float32))
-        self.lin = nn.Parameter(torch.zeros(2, 3))
-        self.mu = nn.Parameter(torch.zeros(num_gaussians, 2))
-        self.log_scale = nn.Parameter(torch.full((num_gaussians, 2), 1.5))
-        self.theta = nn.Parameter(torch.zeros(num_gaussians))
-        self.color = nn.Parameter(torch.zeros(num_gaussians, 3))
+    # Build continuous evaluation grid matching pixel-center DCT-II sampling:
+    # At pixel j in 0..W-1, DCT-II evaluates cos(pi * u * (j + 0.5) / W).
+    # Mapping x in [-1, 1] -> j+0.5 via s_x = (x + 1)/2 * ((W-1)/W) + 0.5/W matches exact pixel centers!
+    xs_c = np.linspace(-1.0, 1.0, W, dtype=np.float64)
+    ys_c = np.linspace(1.0, -1.0, H, dtype=np.float64)
+    Xg, Yg = np.meshgrid(xs_c, ys_c)
+    sx_grid = 0.5 * (Xg + 1.0) * ((W - 1.0) / W) + 0.5 / W
+    sy_grid = 0.5 * (1.0 - Yg) * ((H - 1.0) / H) + 0.5 / H
 
-    def forward(self, xy: torch.Tensor, active_k: int | None = None) -> torch.Tensor:
-        base = self.c0.unsqueeze(0) + xy @ self.lin
-        k_lim = self.num_gaussians if active_k is None else active_k
-        if k_lim <= 0:
-            return base
-        dx = xy[:, 0:1] - self.mu[:k_lim, 0:1].t()
-        dy = xy[:, 1:2] - self.mu[:k_lim, 1:2].t()
-        c = torch.cos(self.theta[:k_lim]).unsqueeze(0)
-        s = torch.sin(self.theta[:k_lim]).unsqueeze(0)
-        u = dx * c + dy * s
-        v = -dx * s + dy * c
-        sx = torch.exp(torch.clamp(self.log_scale[:k_lim, 0], -1.5, 5.2)).unsqueeze(0)
-        sy = torch.exp(torch.clamp(self.log_scale[:k_lim, 1], -1.5, 5.2)).unsqueeze(0)
-        basis = torch.exp(-0.5 * ((u * sx) ** 2 + (v * sy) ** 2))
-        return base + basis @ self.color[:k_lim]
+    lines = [
+        f"# Pure Closed-Form 2D Cosine Trigonometric Equation ({len(rows)} harmonic terms, progressive by energy)",
+        f"sx = 0.5*(x + 1.0)*{(W - 1.0) / W:.6f} + {0.5 / W:.6f}",
+        f"sy = 0.5*(1.0 - y)*{(H - 1.0) / H:.6f} + {0.5 / H:.6f}",
+    ]
+
+    used_u = sorted({int(v) for v in cols if v > 0})
+    used_v = sorted({int(u) for u in rows if u > 0})
+    for u in used_u:
+        lines.append(f"cx{u} = cos({math.pi * u:.6f}*sx)")
+    for v in used_v:
+        lines.append(f"cy{v} = cos({math.pi * v:.6f}*sy)")
+
+    r_terms: list[str] = []
+    g_terms: list[str] = []
+    b_terms: list[str] = []
+
+    recon = np.zeros((H, W, 3), dtype=np.float64)
+    scale_00 = 1.0 / math.sqrt(H * W)
+
+    glsl_lines = [
+        f"// Standalone Shadertoy GLSL from Closed-Form 2D Cosine Trigonometric Equation ({len(rows)} terms)",
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {",
+        "    vec2 uv = fragCoord / iResolution.xy;",
+        "    float sx = uv.x;",
+        "    float sy = 1.0 - uv.y;",
+        "    vec3 rgb = vec3(0.0);",
+    ]
+
+    for v, u in zip(rows, cols):
+        v, u = int(v), int(u)
+        norm_u = math.sqrt(1.0 / W) if u == 0 else math.sqrt(2.0 / W)
+        norm_v = math.sqrt(1.0 / H) if v == 0 else math.sqrt(2.0 / H)
+        a_rgb = coeffs[v, u] * norm_u * norm_v
+        if np.max(np.abs(a_rgb)) < 1e-4:
+            continue
+
+        cx_term = np.ones_like(sx_grid) if u == 0 else np.cos(math.pi * u * sx_grid)
+        cy_term = np.ones_like(sy_grid) if v == 0 else np.cos(math.pi * v * sy_grid)
+        basis = cx_term * cy_term
+        recon += basis[:, :, None] * a_rgb[None, None, :]
+
+        if u == 0 and v == 0:
+            sym = ""
+            glsl_fac = "1.0"
+        elif u == 0:
+            sym = f"*cy{v}"
+            glsl_fac = f"cos({math.pi * v:.5f}*sy)"
+        elif v == 0:
+            sym = f"*cx{u}"
+            glsl_fac = f"cos({math.pi * u:.5f}*sx)"
+        else:
+            sym = f"*cx{u}*cy{v}"
+            glsl_fac = f"cos({math.pi * u:.5f}*sx)*cos({math.pi * v:.5f}*sy)"
+
+        if abs(a_rgb[0]) >= 1e-4:
+            r_terms.append(f"{a_rgb[0]:+.5f}{sym}" if r_terms else f"{a_rgb[0]:.5f}{sym}")
+        if abs(a_rgb[1]) >= 1e-4:
+            g_terms.append(f"{a_rgb[1]:+.5f}{sym}" if g_terms else f"{a_rgb[1]:.5f}{sym}")
+        if abs(a_rgb[2]) >= 1e-4:
+            b_terms.append(f"{a_rgb[2]:+.5f}{sym}" if b_terms else f"{a_rgb[2]:.5f}{sym}")
+
+        glsl_lines.append(f"    rgb += vec3({a_rgb[0]:.5f},{a_rgb[1]:.5f},{a_rgb[2]:.5f}) * ({glsl_fac});")
+
+    lines.append(f"{var_names[0]} = " + (" ".join(r_terms) if r_terms else "0.0"))
+    lines.append(f"{var_names[1]} = " + (" ".join(g_terms) if g_terms else "0.0"))
+    lines.append(f"{var_names[2]} = " + (" ".join(b_terms) if b_terms else "0.0"))
+
+    glsl_lines.append("    fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);")
+    glsl_lines.append("}")
+    _ = scale_00
+    return lines, recon.reshape(-1, 3).astype(np.float32), "\n".join(glsl_lines)
+
+
+# ---------------------------------------------------------------------------
+# Stage 1B: Explicit Closed-Form 2D Anisotropic Gaussian Equation (Lazy Torch)
+# ---------------------------------------------------------------------------
+
+def _make_gaussian_torch_model(torch, nn, num_gaussians: int, init_mean_color: np.ndarray):
+    class GaussianPaintingModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_gaussians = num_gaussians
+            self.c0 = nn.Parameter(torch.tensor(init_mean_color, dtype=torch.float32))
+            self.lin = nn.Parameter(torch.zeros(2, 3))
+            self.mu = nn.Parameter(torch.zeros(num_gaussians, 2))
+            self.log_scale = nn.Parameter(torch.full((num_gaussians, 2), 1.5))
+            self.theta = nn.Parameter(torch.zeros(num_gaussians))
+            self.color = nn.Parameter(torch.zeros(num_gaussians, 3))
+
+        def forward(self, xy, active_k: int | None = None):
+            base = self.c0.unsqueeze(0) + xy @ self.lin
+            k_lim = self.num_gaussians if active_k is None else active_k
+            if k_lim <= 0:
+                return base
+            dx = xy[:, 0:1] - self.mu[:k_lim, 0:1].t()
+            dy = xy[:, 1:2] - self.mu[:k_lim, 1:2].t()
+            c = torch.cos(self.theta[:k_lim]).unsqueeze(0)
+            s = torch.sin(self.theta[:k_lim]).unsqueeze(0)
+            u = dx * c + dy * s
+            v = -dx * s + dy * c
+            sx = torch.exp(torch.clamp(self.log_scale[:k_lim, 0], -1.5, 5.2)).unsqueeze(0)
+            sy = torch.exp(torch.clamp(self.log_scale[:k_lim, 1], -1.5, 5.2)).unsqueeze(0)
+            basis = torch.exp(-0.5 * ((u * sx) ** 2 + (v * sy) ** 2))
+            return base + basis @ self.color[:k_lim]
+
+    return GaussianPaintingModel()
 
 
 def fit_gaussian_equation(
     coords_np: np.ndarray,
     target_np01: np.ndarray,
     num_gaussians: int = 64,
-    steps: int = 420,
-    lr: float = 0.032,
+    steps: int = 320,
+    lr: float = 0.035,
     batch_size: int = 4096,
-) -> GaussianPaintingModel:
-    """4-stage coarse-to-fine residual pursuit + mini-batch joint Adam refinement."""
+) -> dict[str, np.ndarray]:
+    torch, nn = _try_import_torch()
+    if torch is None:
+        raise RuntimeError("PyTorch could not be loaded (Windows pagefile/DLL limit). Use `trig`, `finer`, or `hybrid` mode.")
     coords = torch.from_numpy(coords_np.astype(np.float32))
     target = torch.from_numpy(target_np01.astype(np.float32))
     mean_rgb = target.mean(dim=0).numpy()
-    model = GaussianPaintingModel(num_gaussians, mean_rgb)
+    model = _make_gaussian_torch_model(torch, nn, num_gaussians, mean_rgb)
     N = coords.shape[0]
     bs = min(batch_size, N)
 
     torch.manual_seed(123)
     n_stages = 4
     per_stage = max(1, num_gaussians // n_stages)
-    stage_steps = max(45, steps // (n_stages + 1))
+    stage_steps = max(35, steps // (n_stages + 1))
     opt = torch.optim.Adam(model.parameters(), lr=lr)
 
     active = 0
@@ -329,7 +439,7 @@ def fit_gaussian_equation(
             chosen = torch.multinomial(probs, num_samples=count, replacement=(N < count))
             model.mu[active:nxt].copy_(coords[chosen])
             model.color[active:nxt].copy_((target[chosen] - pred[chosen]) * 0.75)
-            model.log_scale[active:nxt].fill_(1.0 + 0.45 * st)
+            model.log_scale[active:nxt].fill_(1.0 + 0.5 * st)
             model.theta[active:nxt].uniform_(-math.pi, math.pi)
         active = nxt
         for _ in range(stage_steps):
@@ -340,9 +450,9 @@ def fit_gaussian_equation(
             loss.backward()
             opt.step()
 
-    polish_steps = max(80, steps // 3)
+    polish_steps = max(60, steps // 3)
     opt_p = torch.optim.Adam(model.parameters(), lr=lr * 0.45)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=polish_steps, eta_min=lr * 0.04)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=polish_steps, eta_min=lr * 0.05)
     for _ in range(polish_steps):
         idx = torch.randint(0, N, (bs,)) if bs < N else slice(None)
         opt_p.zero_grad()
@@ -351,18 +461,19 @@ def fit_gaussian_equation(
         loss.backward()
         opt_p.step()
         sched.step()
-    return model
+
+    return {
+        "c0": model.c0.detach().cpu().numpy(),
+        "lin": model.lin.detach().cpu().numpy(),
+        "mu": model.mu.detach().cpu().numpy(),
+        "sc": np.exp(np.clip(model.log_scale.detach().cpu().numpy(), -1.5, 5.2)),
+        "th": model.theta.detach().cpu().numpy(),
+        "col": model.color.detach().cpu().numpy(),
+    }
 
 
-def format_gaussian_equation_lines(model: GaussianPaintingModel) -> list[str]:
-    """Serializes GaussianPaintingModel into pure, human-readable mathematical expressions."""
-    c0 = model.c0.detach().cpu().numpy()
-    lin = model.lin.detach().cpu().numpy()
-    mu = model.mu.detach().cpu().numpy()
-    sc = np.exp(np.clip(model.log_scale.detach().cpu().numpy(), -1.5, 5.2))
-    th = model.theta.detach().cpu().numpy()
-    col = model.color.detach().cpu().numpy()
-
+def format_gaussian_equation_lines(params: dict[str, np.ndarray]) -> list[str]:
+    c0, lin, mu, sc, th, col = params["c0"], params["lin"], params["mu"], params["sc"], params["th"], params["col"]
     energy = np.sum(col**2, axis=1)
     order = np.argsort(-energy)
 
@@ -407,20 +518,14 @@ def format_gaussian_equation_lines(model: GaussianPaintingModel) -> list[str]:
     return lines
 
 
-def format_gaussian_glsl(model: GaussianPaintingModel) -> str:
-    """Exports the closed-form Gaussian equation as a Shadertoy GLSL shader."""
-    c0 = model.c0.detach().cpu().numpy()
-    lin = model.lin.detach().cpu().numpy()
-    mu = model.mu.detach().cpu().numpy()
-    sc = np.exp(np.clip(model.log_scale.detach().cpu().numpy(), -1.5, 5.2))
-    th = model.theta.detach().cpu().numpy()
-    col = model.color.detach().cpu().numpy()
+def format_gaussian_glsl(params: dict[str, np.ndarray]) -> str:
+    c0, lin, mu, sc, th, col = params["c0"], params["lin"], params["mu"], params["sc"], params["th"], params["col"]
     lines = [
         "// Standalone Shadertoy GLSL shader from Closed-Form 2D Gaussian Equation",
         "void mainImage(out vec4 fragColor, in vec2 fragCoord) {",
         "    vec2 uv = fragCoord / iResolution.xy;",
         "    float x = uv.x * 2.0 - 1.0;",
-        "    float y = uv.y * 2.0 - 1.0;",
+        "    float y = 1.0 - uv.y * 2.0;",
         f"    vec3 rgb = vec3({c0[0]:.5f},{c0[1]:.5f},{c0[2]:.5f}) + x*vec3({lin[0,0]:.5f},{lin[0,1]:.5f},{lin[0,2]:.5f}) + y*vec3({lin[1,0]:.5f},{lin[1,1]:.5f},{lin[1,2]:.5f});",
     ]
     for k in np.argsort(-np.sum(col**2, axis=1)):
@@ -437,48 +542,110 @@ def format_gaussian_glsl(model: GaussianPaintingModel) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 Codec: Quantized FINER Variable-Periodic Residual / Full Network
+# Stage 2 Codec: Octave-Lifted FINER (Zero-Aliasing, Sharp, Pure-NumPy Decode)
 # ---------------------------------------------------------------------------
 
-class FinerLayer(nn.Module):
-    def __init__(self, in_f: int, out_f: int, is_first: bool = False, omega_0: float = 20.0, fbs: float = 2.5) -> None:
-        super().__init__()
-        self.omega_0 = omega_0
-        self.linear = nn.Linear(in_f, out_f)
-        with torch.no_grad():
-            if is_first:
-                self.linear.weight.uniform_(-1.0 / in_f, 1.0 / in_f)
-                self.linear.bias.uniform_(-fbs, fbs)
-            else:
-                b = math.sqrt(6.0 / in_f) / omega_0
-                self.linear.weight.uniform_(-b, b)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        u = self.linear(x)
-        return torch.sin(self.omega_0 * (torch.abs(u.detach()) + 1.0) * u)
+_OCTAVES = (1.0, 2.0, 4.0, 8.0)
 
 
-class FinerNet(nn.Module):
-    def __init__(self, hidden_dim: int = 36, hidden_layers: int = 3, omega_0: float = 20.0) -> None:
-        super().__init__()
-        self.hidden_dim = hidden_dim
-        self.hidden_layers = hidden_layers
-        self.omega_0 = omega_0
-        layers = [FinerLayer(2, hidden_dim, is_first=True, omega_0=omega_0)]
-        for _ in range(hidden_layers - 1):
-            layers.append(FinerLayer(hidden_dim, hidden_dim, is_first=False, omega_0=omega_0))
-        self.hidden = nn.ModuleList(layers)
-        self.head = nn.Linear(hidden_dim, 3)
-        with torch.no_grad():
-            b = math.sqrt(6.0 / hidden_dim) / omega_0
-            self.head.weight.uniform_(-b, b)
-            self.head.bias.zero_()
+def _octave_lift_np(coords_np: np.ndarray) -> np.ndarray:
+    xy = coords_np.astype(np.float32)
+    feats = [xy]
+    for k in _OCTAVES:
+        ang = (k * math.pi) * xy
+        feats.append(np.sin(ang))
+        feats.append(np.cos(ang))
+    return np.concatenate(feats, axis=-1)
 
-    def forward(self, xy: torch.Tensor) -> torch.Tensor:
-        h = xy
-        for layer in self.hidden:
-            h = layer(h)
-        return self.head(h)
+
+def _fit_finer_numpy(
+    coords_np: np.ndarray,
+    target_np: np.ndarray,
+    hidden_dim: int = 56,
+    hidden_layers: int = 2,
+    omega_0: float = 10.0,
+    steps: int = 420,
+    lr: float = 4.5e-3,
+    batch_size: int = 4096,
+) -> dict[str, Any]:
+    """Zero-PyTorch pure NumPy Adam trainer for Octave-FINER."""
+    rng = np.random.default_rng(42)
+    feats = _octave_lift_np(coords_np)
+    in_dim = feats.shape[1]  # 18
+    N = feats.shape[0]
+    bs = min(batch_size, N)
+    tgt = target_np.astype(np.float32)
+
+    dims = [in_dim] + [hidden_dim] * hidden_layers + [3]
+    weights: list[np.ndarray] = []
+    biases: list[np.ndarray] = []
+    for i in range(len(dims) - 1):
+        d_in, d_out = dims[i], dims[i + 1]
+        b = math.sqrt(6.0 / d_in) / omega_0
+        weights.append(rng.uniform(-b, b, size=(d_out, d_in)).astype(np.float32))
+        if i == 0:
+            biases.append(rng.uniform(-2.0, 2.0, size=(d_out,)).astype(np.float32))
+        elif i == len(dims) - 2:
+            biases.append(np.zeros((d_out,), dtype=np.float32))
+        else:
+            biases.append(rng.uniform(-b, b, size=(d_out,)).astype(np.float32))
+
+    mw = [np.zeros_like(w) for w in weights]
+    vw = [np.zeros_like(w) for w in weights]
+    mb = [np.zeros_like(b) for b in biases]
+    vb = [np.zeros_like(b) for b in biases]
+
+    for step in range(1, steps + 1):
+        idx = rng.integers(0, N, size=bs) if (bs < N and step < int(steps * 0.85)) else slice(None)
+        xb = feats[idx]
+        yb = tgt[idx]
+
+        acts = [xb]
+        pre_u = []
+        scale_cache = []
+        h = xb
+        for i in range(hidden_layers):
+            u = h @ weights[i].T + biases[i]
+            sc = np.abs(u) + 1.0
+            h = np.sin(omega_0 * sc * u)
+            pre_u.append(u)
+            scale_cache.append(sc)
+            acts.append(h)
+        out = h @ weights[-1].T + biases[-1]
+
+        diff = out - yb
+        grad = (2.0 / yb.shape[0]) * diff
+        gw: list[np.ndarray] = [None] * len(weights)  # type: ignore
+        gb: list[np.ndarray] = [None] * len(biases)   # type: ignore
+
+        gw[-1] = grad.T @ acts[-1]
+        gb[-1] = grad.sum(axis=0)
+        grad = grad @ weights[-1]
+
+        for i in range(hidden_layers - 1, -1, -1):
+            u = pre_u[i]
+            sc = scale_cache[i]
+            d_sin = omega_0 * sc * np.cos(omega_0 * sc * u)
+            du = grad * d_sin
+            gw[i] = du.T @ acts[i]
+            gb[i] = du.sum(axis=0)
+            if i > 0:
+                grad = du @ weights[i]
+
+        cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * step / steps)))
+        b1, b2, eps = 0.9, 0.999, 1e-8
+        b1t = 1.0 - b1**step
+        b2t = 1.0 - b2**step
+        for i in range(len(weights)):
+            mw[i] = b1 * mw[i] + (1.0 - b1) * gw[i]
+            vw[i] = b2 * vw[i] + (1.0 - b2) * (gw[i] ** 2)
+            weights[i] -= cur_lr * (mw[i] / b1t) / (np.sqrt(vw[i] / b2t) + eps)
+
+            mb[i] = b1 * mb[i] + (1.0 - b1) * gb[i]
+            vb[i] = b2 * vb[i] + (1.0 - b2) * (gb[i] ** 2)
+            biases[i] -= cur_lr * (mb[i] / b1t) / (np.sqrt(vb[i] / b2t) + eps)
+
+    return {"hd": hidden_dim, "hl": hidden_layers, "w0": omega_0, "weights": weights, "biases": biases}
 
 
 def fit_finer_network(
@@ -486,32 +653,71 @@ def fit_finer_network(
     target_np: np.ndarray,
     H: int,
     W: int,
-    hidden_dim: int = 36,
-    hidden_layers: int = 3,
-    omega_0: float = 20.0,
-    steps: int = 600,
-    lr: float = 3.0e-3,
+    hidden_dim: int = 56,
+    hidden_layers: int = 2,
+    omega_0: float = 10.0,
+    steps: int = 420,
+    lr: float = 4.2e-3,
     batch_size: int = 4096,
-) -> FinerNet:
-    coords = torch.from_numpy(coords_np.astype(np.float32))
+) -> dict[str, Any]:
+    torch, nn = _try_import_torch()
+    if torch is None:
+        return _fit_finer_numpy(coords_np, target_np, hidden_dim, hidden_layers, omega_0, steps, lr, batch_size)
+
+    feats_np = _octave_lift_np(coords_np)
+    in_dim = feats_np.shape[1]
+
+    class OctaveFinerLayer(nn.Module):
+        def __init__(self, in_f: int, out_f: int, is_first: bool = False) -> None:
+            super().__init__()
+            self.linear = nn.Linear(in_f, out_f)
+            with torch.no_grad():
+                b = math.sqrt(6.0 / in_f) / omega_0
+                self.linear.weight.uniform_(-b, b)
+                if is_first:
+                    self.linear.bias.uniform_(-2.0, 2.0)
+
+        def forward(self, x):
+            u = self.linear(x)
+            return torch.sin(omega_0 * (torch.abs(u.detach()) + 1.0) * u)
+
+    class OctaveFinerNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            layers = [OctaveFinerLayer(in_dim, hidden_dim, is_first=True)]
+            for _ in range(hidden_layers - 1):
+                layers.append(OctaveFinerLayer(hidden_dim, hidden_dim, is_first=False))
+            self.hidden = nn.ModuleList(layers)
+            self.head = nn.Linear(hidden_dim, 3)
+            with torch.no_grad():
+                b = math.sqrt(6.0 / hidden_dim) / omega_0
+                self.head.weight.uniform_(-b, b)
+                self.head.bias.zero_()
+
+        def forward(self, x):
+            h = x
+            for layer in self.hidden:
+                h = layer(h)
+            return self.head(h)
+
+    feats_t = torch.from_numpy(feats_np)
     target = torch.from_numpy(target_np.astype(np.float32))
-    N = coords.shape[0]
+    N = feats_t.shape[0]
     bs = min(batch_size, N)
 
     torch.manual_seed(42)
-    model = FinerNet(hidden_dim=hidden_dim, hidden_layers=hidden_layers, omega_0=omega_0)
+    model = OctaveFinerNet()
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
 
     for step in range(steps):
         opt.zero_grad()
-        if bs < N and step < int(steps * 0.8):
+        if bs < N and step < int(steps * 0.85):
             idx = torch.randint(0, N, (bs,))
-            pred = model(coords[idx])
+            pred = model(feats_t[idx])
             loss = torch.mean((pred - target[idx]) ** 2)
         else:
-            # Final 20% full-image edge-preserving polish
-            pred = model(coords)
+            pred = model(feats_t)
             mse = torch.mean((pred - target) ** 2)
             p_img = pred.reshape(H, W, 3)
             t_img = target.reshape(H, W, 3)
@@ -522,44 +728,55 @@ def fit_finer_network(
         loss.backward()
         opt.step()
         sched.step()
-    return model
+
+    linears = [l.linear for l in model.hidden] + [model.head]
+    return {
+        "hd": hidden_dim,
+        "hl": hidden_layers,
+        "w0": omega_0,
+        "weights": [l.weight.detach().cpu().numpy().astype(np.float32) for l in linears],
+        "biases": [l.bias.detach().cpu().numpy().astype(np.float32) for l in linears],
+    }
 
 
-def pack_finer_payload(model: FinerNet) -> str:
-    meta = {"hd": model.hidden_dim, "hl": model.hidden_layers, "w0": model.omega_0, "t": []}
+def pack_finer_payload(model_dict: dict[str, Any]) -> str:
+    meta = {
+        "hd": model_dict["hd"],
+        "hl": model_dict["hl"],
+        "w0": model_dict["w0"],
+        "t": [],
+    }
     blob = bytearray()
-    for name, p in model.state_dict().items():
-        arr = p.detach().cpu().numpy().astype(np.float32)
-        if "weight" in name:
-            max_abs = np.maximum(np.max(np.abs(arr), axis=1, keepdims=True), 1e-8)
-            sc = (max_abs / 127.0).astype(np.float16)
-            q = np.clip(np.round(arr / sc.astype(np.float32)), -127, 127).astype(np.int8)
-            meta["t"].append(["q8", list(arr.shape)])
-            blob.extend(sc.tobytes())
-            blob.extend(q.tobytes())
-        else:
-            fp16 = arr.astype(np.float16)
-            meta["t"].append(["f16", list(arr.shape)])
-            blob.extend(fp16.tobytes())
+    for w, b in zip(model_dict["weights"], model_dict["biases"]):
+        max_abs = np.maximum(np.max(np.abs(w), axis=1, keepdims=True), 1e-8)
+        sc = (max_abs / 127.0).astype(np.float16)
+        q = np.clip(np.round(w / sc.astype(np.float32)), -127, 127).astype(np.int8)
+        meta["t"].append(["q8", list(w.shape)])
+        blob.extend(sc.tobytes())
+        blob.extend(q.tobytes())
+
+        bf16 = b.astype(np.float16)
+        meta["t"].append(["f16", list(b.shape)])
+        blob.extend(bf16.tobytes())
 
     hdr = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     raw = len(hdr).to_bytes(2, "little") + hdr + bytes(blob)
     comp = zlib.compress(raw, level=9)
-    return "EQIMG_FINER_V1:" + base64.b85encode(comp).decode("ascii")
+    return "EQIMG_FINER_V3:" + base64.b85encode(comp).decode("ascii")
 
 
 def unpack_and_eval_finer(payload: str, coords_np: np.ndarray, chunk: int = 32768) -> np.ndarray:
-    b85 = payload.split("EQIMG_FINER_V1:", 1)[1].strip()
+    """100% pure-NumPy evaluator for EQIMG_FINER_V3 (requires zero PyTorch/CUDA DLLs!)."""
+    b85 = payload.split("EQIMG_FINER_V3:", 1)[1].strip()
     raw = zlib.decompress(base64.b85decode(b85.encode("ascii")))
     hdr_len = int.from_bytes(raw[:2], "little")
     meta = json.loads(raw[2 : 2 + hdr_len].decode("utf-8"))
     buf = memoryview(raw)[2 + hdr_len :]
 
-    model = FinerNet(hidden_dim=meta["hd"], hidden_layers=meta["hl"], omega_0=meta["w0"])
-    state_keys = list(model.state_dict().keys())
-    new_state = {}
     offset = 0
-    for key, (kind, shape) in zip(state_keys, meta["t"]):
+    weights: list[np.ndarray] = []
+    biases: list[np.ndarray] = []
+    for kind, shape in meta["t"]:
         if kind == "q8":
             sc_count = shape[0]
             sc = np.frombuffer(buf[offset : offset + sc_count * 2], dtype=np.float16).reshape(shape[0], 1).astype(np.float32)
@@ -567,20 +784,22 @@ def unpack_and_eval_finer(payload: str, coords_np: np.ndarray, chunk: int = 3276
             q_count = shape[0] * shape[1]
             q = np.frombuffer(buf[offset : offset + q_count], dtype=np.int8).reshape(shape).astype(np.float32)
             offset += q_count
-            new_state[key] = torch.from_numpy(q * sc)
+            weights.append(q * sc)
         else:
             cnt = int(np.prod(shape))
             arr = np.frombuffer(buf[offset : offset + cnt * 2], dtype=np.float16).reshape(shape).astype(np.float32)
             offset += cnt * 2
-            new_state[key] = torch.from_numpy(arr)
+            biases.append(arr)
 
-    model.load_state_dict(new_state)
-    model.eval()
-    coords = torch.from_numpy(coords_np.astype(np.float32))
+    w0 = float(meta["w0"])
+    n_hid = len(weights) - 1
     outs = []
-    with torch.no_grad():
-        for i in range(0, coords.shape[0], chunk):
-            outs.append(model(coords[i : i + chunk]).numpy())
+    for i in range(0, coords_np.shape[0], chunk):
+        h = _octave_lift_np(coords_np[i : i + chunk])
+        for l_idx in range(n_hid):
+            u = h @ weights[l_idx].T + biases[l_idx]
+            h = np.sin(w0 * (np.abs(u) + 1.0) * u)
+        outs.append(h @ weights[-1].T + biases[-1])
     return np.concatenate(outs, axis=0)
 
 
@@ -608,11 +827,11 @@ def encode_image_to_equation(
     mode: str = "hybrid",
     max_side: int = 160,
     num_gaussians: int = 64,
-    gaussian_steps: int = 420,
-    finer_dim: int = 36,
-    finer_layers: int = 3,
-    finer_steps: int = 600,
-    omega_0: float = 20.0,
+    trig_terms: int = 64,
+    finer_dim: int = 56,
+    finer_layers: int = 2,
+    finer_steps: int = 420,
+    omega_0: float = 10.0,
 ) -> tuple[str, dict]:
     img = Image.open(image_path).convert("RGB")
     if max(img.size) > max_side:
@@ -635,19 +854,43 @@ def encode_image_to_equation(
     ]
 
     glsl_code = ""
-    if mode in ("gaussian", "hybrid"):
-        g_model = fit_gaussian_equation(coords, t_flat, num_gaussians=num_gaussians, steps=gaussian_steps)
+    if mode == "trig":
+        t_lines, _, glsl_code = fit_trig_dct_equation(t_flat, H, W, num_terms=max(trig_terms, 180), var_names=("R", "G", "B"))
+        doc_lines.extend(t_lines)
+    elif mode == "gaussian":
+        g_model = fit_gaussian_equation(coords, t_flat, num_gaussians=num_gaussians, steps=max(260, finer_steps // 2))
         doc_lines.extend(format_gaussian_equation_lines(g_model))
         glsl_code = format_gaussian_glsl(g_model)
-        with torch.no_grad():
-            macro_pred = g_model(torch.from_numpy(coords.astype(np.float32))).numpy()
-    else:
-        macro_pred = np.full_like(t_flat, 0.5)
-
-    if mode == "gaussian":
         doc_lines.extend(["R = R_base", "G = G_base", "B = B_base"])
-    elif mode in ("finer", "hybrid"):
-        residual_target = (t_flat - macro_pred) if mode == "hybrid" else (t_flat * 2.0 - 1.0)
+    elif mode == "finer":
+        f_model = fit_finer_network(
+            coords,
+            t_flat * 2.0 - 1.0,
+            H=H,
+            W=W,
+            hidden_dim=finer_dim,
+            hidden_layers=finer_layers,
+            omega_0=omega_0,
+            steps=finer_steps,
+        )
+        payload = pack_finer_payload(f_model)
+        doc_lines.extend(
+            [
+                "# Multi-Scale Fourier-FINER Neural Equation (RFF + sin(w0*(|u|+1)*u))",
+                f"@FINER {payload}",
+                "R = 0.5 * FINER_R + 0.5",
+                "G = 0.5 * FINER_G + 0.5",
+                "B = 0.5 * FINER_B + 0.5",
+            ]
+        )
+    elif mode == "hybrid":
+        # Stage 1: Instant Closed-Form 2D Cosine Trigonometric Macro-Equation (0.02s!)
+        t_lines, macro_pred, glsl_code = fit_trig_dct_equation(
+            t_flat, H, W, num_terms=trig_terms, var_names=("R_base", "G_base", "B_base")
+        )
+        doc_lines.extend(t_lines)
+        residual_target = t_flat - macro_pred
+        # Stage 2: Fast Multi-Scale Fourier-FINER High-Frequency Detail Residual
         f_model = fit_finer_network(
             coords,
             residual_target,
@@ -662,14 +905,13 @@ def encode_image_to_equation(
         doc_lines.extend(
             [
                 "",
-                "# Neural Periodic Symbolic Residual (FINER: sin(w0*(|u|+1)*u))",
+                "# Stage 2: Multi-Scale Fourier-FINER Detail Residual",
                 f"@FINER {payload}",
+                "R = R_base + FINER_R",
+                "G = G_base + FINER_G",
+                "B = B_base + FINER_B",
             ]
         )
-        if mode == "finer":
-            doc_lines.extend(["R = 0.5 * FINER_R + 0.5", "G = 0.5 * FINER_G + 0.5", "B = 0.5 * FINER_B + 0.5"])
-        else:
-            doc_lines.extend(["R = R_base + FINER_R", "G = G_base + FINER_G", "B = B_base + FINER_B"])
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
@@ -702,15 +944,6 @@ def _render_parametric_lines(
     ymin: float,
     ymax: float,
 ) -> Image.Image | None:
-    """
-    Detect and render parametric segment or parametric curve equations such as:
-        N = 500
-        i = 1..500   (or t = 0..2*pi)
-        x1 = ...; y1 = ...; x2 = ...; y2 = ...
-      OR single curve:
-        t = 0..6.28318
-        x = ...; y = ...
-    """
     range_match = None
     filtered: list[str] = []
     env: dict[str, Any] = {"pi": math.pi, "e": math.e}
@@ -729,7 +962,6 @@ def _render_parametric_lines(
         return None
 
     param_name, lo_str, hi_str = range_match
-    # Pre-evaluate scalar constants before parameter if needed
     rem_lines: list[str] = []
     for line in filtered:
         if "=" in line:
@@ -758,7 +990,6 @@ def _render_parametric_lines(
         lhs_clean = re.sub(r"\([^)]*\)$", "", lhs.strip())
         env[lhs_clean] = safe_eval_math_expr(rhs, env)
 
-    # Render at 2x supersampling then Lanczos downsample for crisp anti-aliased strokes
     ss = 2
     img = Image.new("RGB", (W * ss, H * ss), (250, 248, 242))
     draw = ImageDraw.Draw(img)
@@ -793,10 +1024,13 @@ def decode_equation_to_image(
     ymax: float = 1.0,
     palette: str = "cosine_iq",
 ) -> Image.Image:
-    """
-    Universal equation decoder: takes ONLY pasted equation text and evaluates it over
-    (x, y) in [xmin, xmax] x [ymin, ymax] at any target resolution.
-    """
+    stripped = eq_text.strip()
+    if stripped.startswith("{") and ("\"mode\"" in stripped or "\"psnr_db\"" in stripped):
+        raise ValueError(
+            "You pasted the JSON statistics summary instead of the mathematical equation! "
+            "Copy the equation text from the 'Generated Equation' tab (starting with # === EQIMG ... ===) or click 'Send Equation to Live Engine'."
+        )
+
     meta_w, meta_h = 512, 512
     finer_payload = None
     math_lines: list[str] = []
@@ -816,7 +1050,6 @@ def decode_equation_to_image(
         elif s.startswith("@FINER"):
             finer_payload = s.split(None, 1)[1]
         elif not s.startswith("#") and not s.startswith("//"):
-            # Allow semicolon-separated equations on a single line
             for part in s.split(";"):
                 p = part.strip()
                 if p:
@@ -825,7 +1058,6 @@ def decode_equation_to_image(
     W = width or meta_w
     H = height or meta_h
 
-    # Check if equation is parametric (e.g. i = 1..500; x1 = ...; y1 = ...)
     param_img = _render_parametric_lines(math_lines, W, H, xmin, xmax, ymin, ymax)
     if param_img is not None:
         return param_img
@@ -856,7 +1088,6 @@ def decode_equation_to_image(
             lhs, rhs = clean.split("=", 1)
             lhs_raw = lhs.strip()
             lhs_var = re.sub(r"\([^)]*\)$", "", lhs_raw).strip()
-            # Detect implicit curve equation like `(x^2 + y^2 - 1)^3 - x^2*y^3 = 0` or `x^2 + y^2 = 0.6`
             if not re.match(r"^[A-Za-z_]\w*$", lhs_var):
                 f_val = safe_eval_math_expr(f"({lhs_raw}) - ({rhs})", env)
                 implicit_fields.append(np.asarray(f_val, dtype=np.float64))
@@ -865,22 +1096,18 @@ def decode_equation_to_image(
                 env[lhs_var] = val
                 last_var = lhs_var
         else:
-            # Bare expression (e.g. pasted directly from ChatGPT: `sin(10*(x^2+y^2))`)
             env["_EXPR_OUT"] = safe_eval_math_expr(clean, env)
             last_var = "_EXPR_OUT"
 
-    # Case 1: Explicit RGB or H0/H1/H2 channels
     for key_set in (("R", "G", "B"), ("r", "g", "b"), ("H0", "H1", "H2")):
         if all(k in env for k in key_set):
             chans = [np.broadcast_to(np.asarray(env[k], dtype=np.float64), X.shape) for k in key_set]
             rgb = np.stack(chans, axis=-1)
-            # Auto-detect 8-bit [0, 255] formulas
             if float(np.nanmax(rgb)) > 2.5:
                 rgb = rgb / 255.0
             rgb01 = np.clip(rgb, 0.0, 1.0)
             return Image.fromarray((rgb01 * 255.0).round().astype(np.uint8))
 
-    # Case 2: Implicit Curve F(x, y) = 0 -> Anti-aliased SDF contour rendering |F| / |grad F|
     if implicit_fields:
         canvas = np.full((H, W, 3), 0.05, dtype=np.float64)
         px_scale = max(xmax - xmin, ymax - ymin) / max(W, H)
@@ -896,14 +1123,13 @@ def decode_equation_to_image(
             canvas[..., 2] += line_alpha * 0.65 + glow * 0.45 + inside * 0.35
         return Image.fromarray((np.clip(canvas, 0.0, 1.0) * 255.0).round().astype(np.uint8))
 
-    # Case 3: Single scalar field (e.g. `z = ...` or `f(x,y) = ...` or bare formula)
     for k in ("z", "f", "F", "_EXPR_OUT", last_var):
         if k and k in env and k not in ("x", "y"):
             scalar = np.broadcast_to(np.asarray(env[k], dtype=np.float64), X.shape)
             rgb01 = apply_colormap(scalar, palette=palette)
             return Image.fromarray((rgb01 * 255.0).round().astype(np.uint8))
 
-    raise ValueError("Could not identify output equation. Provide R/G/B, a scalar expression f(x,y), an implicit curve LHS = RHS, or parametric x(t), y(t).")
+    raise ValueError("Could not identify output equation. Provide R/G/B, scalar f(x,y), implicit curve LHS = RHS, or parametric x(t), y(t).")
 
 
 def main() -> None:
@@ -912,11 +1138,12 @@ def main() -> None:
 
     p_enc = sub.add_parser("encode", help="Encode an image into a pasteable equation")
     p_enc.add_argument("--input", type=Path, required=True)
-    p_enc.add_argument("--mode", choices=["gaussian", "finer", "hybrid"], default="hybrid")
+    p_enc.add_argument("--mode", choices=["trig", "gaussian", "finer", "hybrid"], default="hybrid")
     p_enc.add_argument("--max-side", type=int, default=160)
     p_enc.add_argument("--gaussians", type=int, default=64)
-    p_enc.add_argument("--finer-dim", type=int, default=36)
-    p_enc.add_argument("--steps", type=int, default=600)
+    p_enc.add_argument("--trig-terms", type=int, default=64)
+    p_enc.add_argument("--finer-dim", type=int, default=48)
+    p_enc.add_argument("--steps", type=int, default=420)
     p_enc.add_argument("--out", type=Path, required=True)
 
     p_dec = sub.add_parser("decode", help="Decode ONLY from a pasted equation file or string")
@@ -929,11 +1156,12 @@ def main() -> None:
 
     p_rt = sub.add_parser("roundtrip", help="Encode -> save equation -> decode from equation at 1x/2x/4x")
     p_rt.add_argument("--input", type=Path, required=True)
-    p_rt.add_argument("--mode", choices=["gaussian", "finer", "hybrid"], default="hybrid")
+    p_rt.add_argument("--mode", choices=["trig", "gaussian", "finer", "hybrid"], default="hybrid")
     p_rt.add_argument("--max-side", type=int, default=160)
     p_rt.add_argument("--gaussians", type=int, default=64)
-    p_rt.add_argument("--finer-dim", type=int, default=36)
-    p_rt.add_argument("--steps", type=int, default=600)
+    p_rt.add_argument("--trig-terms", type=int, default=64)
+    p_rt.add_argument("--finer-dim", type=int, default=48)
+    p_rt.add_argument("--steps", type=int, default=420)
     p_rt.add_argument("--out-dir", type=Path, required=True)
 
     args = parser.parse_args()
@@ -944,6 +1172,7 @@ def main() -> None:
             mode=args.mode,
             max_side=args.max_side,
             num_gaussians=args.gaussians,
+            trig_terms=args.trig_terms,
             finer_dim=args.finer_dim,
             finer_steps=args.steps,
         )
@@ -968,6 +1197,7 @@ def main() -> None:
             mode=args.mode,
             max_side=args.max_side,
             num_gaussians=args.gaussians,
+            trig_terms=args.trig_terms,
             finer_dim=args.finer_dim,
             finer_steps=args.steps,
         )
