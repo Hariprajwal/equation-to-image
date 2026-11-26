@@ -1,8 +1,7 @@
 """
-Vectorized PyTorch CPU Renderer for Inigo Quilez-Style Procedural Math Landscape
-================================================================================
-Mirrors the core mathematical stages from Quilez's video (BFld4EBO2RE) and
-`prototypes/quilez_landscape.glsl`:
+Vectorized PyTorch CPU Renderer for Procedural Mathematical Landscape
+=====================================================================
+Mirrors the core mathematical stages from `prototypes/procedural_landscape.glsl`:
   - Piecewise C1 cubic-Hermite value noise tiles
   - 7-octave fBm with Pythagorean (3, 4, 5) rotation matrix + chain-rule cliff sculpting
   - Analytical surface derivatives & normals
@@ -12,7 +11,7 @@ Mirrors the core mathematical stages from Quilez's video (BFld4EBO2RE) and
   - Low-pass gradient volumetric clouds + grazing Fresnel highlights + 20th-root vignette
 
 Run:
-    python prototypes/quilez_landscape_preview.py --out outputs/quilez_landscape_math.png --width 640 --height 360
+    python prototypes/procedural_landscape_renderer.py --out outputs/sample_landscape.png --width 640 --height 360
 """
 
 from __future__ import annotations
@@ -400,7 +399,7 @@ def render_quilez_landscape(width: int = 640, height: int = 360) -> Image.Image:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=Path("outputs/quilez_landscape_math.png"))
+    parser.add_argument("--out", type=Path, default=Path("outputs/sample_landscape.png"))
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=360)
     args = parser.parse_args()

@@ -17,7 +17,7 @@ complexity wall on high-entropy photographic/brushstroke textures—motivating o
 Neuro-Symbolic Hybrid Engine (`engine/eqimg_engine.py`).
 
 Run:
-    python prototypes/symbolic_regression_patch.py --image outputs/yeganeh_harmonic_painting.png
+    python prototypes/symbolic_equation_search.py --synthetic --image outputs/sample_landscape.png
 """
 
 from __future__ import annotations

@@ -244,8 +244,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="samples" id="sampleBar">
-      <span class="chip active" onclick="pickSample(this, 'quilez_landscape_math.png')">Quilez Valley</span>
-      <span class="chip" onclick="pickSample(this, 'yeganeh_harmonic_painting.png')">Yeganeh Dusk</span>
+      <span class="chip active" onclick="pickSample(this, 'sample_landscape.png')">Procedural Valley</span>
+      <span class="chip" onclick="pickSample(this, 'sample_harmonic.png')">Harmonic Dusk</span>
       <span class="chip" onclick="pickSample(this, 'sample_astronaut.png')">Astronaut Portrait</span>
       <span class="chip" onclick="pickSample(this, 'sample_chelsea.png')">Chelsea Cat</span>
     </div>
@@ -375,7 +375,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 const PRESETS = __PRESETS_JSON__;
-let currentSample = "quilez_landscape_math.png";
+let currentSample = "sample_landscape.png";
 let uploadedB64 = null;
 let encImages = { orig: null, macro: null, recon: null, diff: null };
 let encOutputs = { eq: "", glsl: "", json: "" };

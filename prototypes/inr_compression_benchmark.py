@@ -7,7 +7,7 @@ logs exact compression ratios (raw vs float32 vs quantized int8+zlib), evaluates
 reconstructs at 1x, 2x, and 4x super-resolution, and exports a standalone Shadertoy GLSL shader.
 
 Run:
-    python prototypes/siren_inr_compression.py --image outputs/yeganeh_harmonic_painting.png --steps 1200
+    python prototypes/inr_compression_benchmark.py --image outputs/sample_landscape.png --steps 800
 """
 
 from __future__ import annotations

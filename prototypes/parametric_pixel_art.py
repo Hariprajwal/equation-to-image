@@ -135,14 +135,14 @@ def main() -> None:
     print(f"[F(x) Smooth Quantizer Check] Max error on [0.01, 0.99]: {max_err:.4f} levels")
 
     t0 = time.perf_counter()
-    bird_path = args.out_dir / "yeganeh_bird_in_flight.png"
+    bird_path = args.out_dir / "sample_parametric_bird.png"
     render_bird_in_flight(bird_path)
     print(f"[Parametric Art] Saved {bird_path} in {time.perf_counter() - t0:.2f}s")
 
     t1 = time.perf_counter()
     rgb, eq_text = evaluate_harmonic_painting_equations(args.size, args.size)
-    painting_path = args.out_dir / "yeganeh_harmonic_painting.png"
-    eq_path = args.out_dir / "yeganeh_harmonic_painting.eqimg.txt"
+    painting_path = args.out_dir / "sample_harmonic.png"
+    eq_path = args.out_dir / "sample_harmonic.eqimg.txt"
     Image.fromarray(rgb).save(painting_path)
     eq_path.write_text(eq_text + "\n", encoding="utf-8")
     raw_bytes = args.size * args.size * 3
